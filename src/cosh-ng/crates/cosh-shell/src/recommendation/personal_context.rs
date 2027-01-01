@@ -134,22 +134,32 @@ pub(crate) fn normalize_remote(remote: &str) -> Option<String> {
         return None;
     }
     let without_credentials = if let Some((scheme, rest)) = remote.split_once("://") {
-        let authority_and_path = rest
-            .split_once('@')
-            .map(|(_, suffix)| suffix)
-            .unwrap_or(rest);
-        format!("{}://{}", scheme.to_ascii_lowercase(), authority_and_path)
-    } else if let Some((_, suffix)) = remote.split_once('@') {
-        suffix.to_string()
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(authority);
+        format!("{}://{}{}", scheme.to_ascii_lowercase(), host, tail)
+    } else if let Some(colon) = remote.find(':') {
+        let has_slash_before_colon = remote[..colon].contains('/');
+        if has_slash_before_colon {
+            remote.to_string()
+        } else {
+            let (host_spec, path) = remote.split_at(colon);
+            let host = host_spec
+                .rsplit_once('@')
+                .map(|(_, host)| host)
+                .unwrap_or(host_spec);
+            format!("{host}{path}")
+        }
     } else {
         remote.to_string()
     };
-    Some(
-        without_credentials
-            .trim_end_matches('/')
-            .trim_end_matches(".git")
-            .to_ascii_lowercase(),
-    )
+    let lower = without_credentials.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    Some(stripped.to_string())
 }
 
 fn normalize_outside_repo_path(cwd: &Path, home: &Path) -> String {

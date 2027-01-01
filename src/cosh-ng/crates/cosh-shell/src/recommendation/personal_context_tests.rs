@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::personal_context::{build_activity_context, discover_repo_context};
+use super::personal_context::{build_activity_context, discover_repo_context, normalize_remote};
 
 #[test]
 fn repo_context_persists_digest_name_and_relative_cwd_only() {
@@ -82,4 +82,57 @@ fn discovers_origin_and_worktree_common_identity_without_running_git() {
         Some("github.com:acme/payments")
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn normalize_remote_strips_full_userinfo_with_embedded_at_signs() {
+    assert_eq!(
+        normalize_remote("https://alice@corp.example:p@ssword@github.com/Acme/Payments.git")
+            .as_deref(),
+        Some("https://github.com/acme/payments")
+    );
+    assert_eq!(
+        normalize_remote("ssh://user@corp@github.com:22/Acme/Payments.git").as_deref(),
+        Some("ssh://github.com:22/acme/payments")
+    );
+    assert_eq!(
+        normalize_remote("user@corp@github.com:Acme/Payments.git").as_deref(),
+        Some("github.com:acme/payments")
+    );
+}
+
+#[test]
+fn normalize_remote_preserves_at_signs_in_paths_and_local_remotes() {
+    assert_eq!(
+        normalize_remote("https://github.com/org/@scope/repo.git").as_deref(),
+        Some("https://github.com/org/@scope/repo")
+    );
+    assert_eq!(
+        normalize_remote("file:///srv/team@org/repo.git").as_deref(),
+        Some("file:///srv/team@org/repo")
+    );
+    assert_eq!(
+        normalize_remote("github.com:org/@scope/repo.git").as_deref(),
+        Some("github.com:org/@scope/repo")
+    );
+    assert_eq!(
+        normalize_remote("/srv/team@org/repo.git").as_deref(),
+        Some("/srv/team@org/repo")
+    );
+}
+
+#[test]
+fn normalize_remote_strips_single_case_insensitive_git_suffix() {
+    assert_eq!(
+        normalize_remote("https://github.com/Acme/Payments.GIT/").as_deref(),
+        Some("https://github.com/acme/payments")
+    );
+    assert_eq!(
+        normalize_remote("git@github.com:Acme/Payments.GIT").as_deref(),
+        Some("github.com:acme/payments")
+    );
+    assert_eq!(
+        normalize_remote("https://github.com/Acme/repo.git.git").as_deref(),
+        Some("https://github.com/acme/repo.git")
+    );
 }
