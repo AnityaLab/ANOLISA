@@ -50,16 +50,14 @@ pub struct AtifQuery {
 /// Query parameter: `path` — absolute path to the `.jsonl` file
 #[get("/api/local-session/atif")]
 pub async fn convert_local_to_atif(query: web::Query<AtifQuery>) -> impl Responder {
-    let path = query.path.clone();
-
-    if !is_safe_session_path(&path) {
+    let Some(canonical) = resolve_safe_session_path(&query.path) else {
         return HttpResponse::BadRequest().body(
             "Invalid file path: must be a .jsonl/.json file under a known session directory",
         );
-    }
+    };
 
-    let path_for_log = path.clone();
-    let result = web::block(move || convert_jsonl_to_atif(std::path::Path::new(&path))).await;
+    let path_for_log = canonical.display().to_string();
+    let result = web::block(move || convert_jsonl_to_atif(&canonical)).await;
 
     match result {
         Ok(Ok(doc)) => HttpResponse::Ok().json(doc),
@@ -86,22 +84,20 @@ pub struct FileQuery {
 /// Query parameter: `path` — absolute path to the `.jsonl` file
 #[get("/api/local-session/file")]
 pub async fn read_local_session_file(query: web::Query<FileQuery>) -> impl Responder {
-    let path = query.path.as_str();
-
-    if !is_safe_session_path(path) {
+    let Some(canonical) = resolve_safe_session_path(&query.path) else {
         return HttpResponse::BadRequest().body(
             "Invalid file path: must be a .jsonl/.json file under a known session directory",
         );
-    }
+    };
 
     // Block on file I/O to avoid blocking the async runtime. Lossy decode:
     // a session file torn mid-write by a killed agent can end in the middle
     // of a multi-byte character, and a strict `read_to_string` would answer
     // 404 for a file that exists, hiding the complete records before the
     // tail from the raw viewer.
-    let path_owned = path.to_string();
+    let path_for_log = canonical.display().to_string();
     match web::block(move || {
-        std::fs::read(&path_owned).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        std::fs::read(&canonical).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     })
     .await
     {
@@ -109,7 +105,7 @@ pub async fn read_local_session_file(query: web::Query<FileQuery>) -> impl Respo
             .content_type("application/jsonl; charset=utf-8")
             .body(content),
         Ok(Err(e)) => {
-            log::error!("Failed to read {}: {}", path, e);
+            log::error!("Failed to read {}: {}", path_for_log, e);
             HttpResponse::NotFound().body(format!("File not found: {}", e))
         }
         Err(e) => {
@@ -119,32 +115,42 @@ pub async fn read_local_session_file(query: web::Query<FileQuery>) -> impl Respo
     }
 }
 
+fn has_session_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "jsonl" || ext == "json")
+}
+
+/// Resolve and validate that `path` is an absolute `.jsonl`/`.json` regular
+/// file whose canonical path stays within a known session directory.
+fn resolve_safe_session_path(path: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(path);
+
+    if !p.is_absolute() || !has_session_extension(p) {
+        return None;
+    }
+
+    // Canonicalize to resolve symlinks and `..` traversal, then re-verify the
+    // extension and regular-file type on the resolved target so symlinks cannot
+    // expose arbitrary non-session files or directories inside a session root.
+    let canonical = p.canonicalize().ok()?;
+    if !has_session_extension(&canonical)
+        || !std::fs::metadata(&canonical).is_ok_and(|meta| meta.is_file())
+    {
+        return None;
+    }
+
+    // Must be under $HOME/<known-session-root>
+    let home = dirs::home_dir()?;
+    is_under_known_session_root(&canonical, &home).then_some(canonical)
+}
+
 /// Validate that the path is a .jsonl/.json file under a known session directory.
 ///
 /// Canonicalizes the path and ensures it starts with the user's home directory
 /// joined with one of the known session root subdirs (e.g. `.claude/projects`).
+#[cfg(test)]
 fn is_safe_session_path(path: &str) -> bool {
-    let p = std::path::Path::new(path);
-
-    // Must have .jsonl or .json extension
-    if !p
-        .extension()
-        .is_some_and(|ext| ext == "jsonl" || ext == "json")
-    {
-        return false;
-    }
-
-    // Canonicalize to resolve symlinks and `..` traversal
-    let canonical = match p.canonicalize() {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-
-    // Must be under $HOME/<known-session-root>
-    match dirs::home_dir() {
-        Some(home) => is_under_known_session_root(&canonical, &home),
-        None => false,
-    }
+    resolve_safe_session_path(path).is_some()
 }
 
 /// Session roots whose files the local viewer may open, relative to `home`.
@@ -293,5 +299,91 @@ mod tests {
             .to_request();
         let resp = actix_web::test::call_service(&app, req).await;
         assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn rejects_symlinked_non_session_target_dirs_and_relative_paths() {
+        if std::env::var_os("ANOLISA_LOCAL_SESSIONS_SAFETY_CHILD").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let demo = home.path().join(".claude/projects/demo");
+            std::fs::create_dir_all(&demo).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "local_sessions::tests::rejects_symlinked_non_session_target_dirs_and_relative_paths",
+                    "--nocapture",
+                ])
+                .current_dir(&demo)
+                .env("ANOLISA_LOCAL_SESSIONS_SAFETY_CHILD", "1")
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let home = dirs::home_dir().unwrap();
+        let demo = home.join(".claude/projects/demo");
+        let valid = demo.join("session.jsonl");
+        std::fs::write(&valid, "{\"ok\":true}\n").unwrap();
+
+        let secret = demo.join(".env");
+        std::fs::write(&secret, "API_KEY=super-secret\n").unwrap();
+        let spoof_link = demo.join("spoof.jsonl");
+        std::os::unix::fs::symlink(&secret, &spoof_link).unwrap();
+
+        let dir_json = demo.join("subdir.json");
+        std::fs::create_dir_all(&dir_json).unwrap();
+
+        // Legitimate absolute session file remains allowed.
+        assert!(is_safe_session_path(valid.to_str().unwrap()));
+
+        // Symlink to a non-.json/.jsonl target inside the same root must be rejected.
+        assert!(
+            !is_safe_session_path(spoof_link.to_str().unwrap()),
+            "symlink to non-session file must be rejected"
+        );
+
+        // Directories with a .json/.jsonl suffix must be rejected.
+        assert!(
+            !is_safe_session_path(dir_json.to_str().unwrap()),
+            "directory named *.json must be rejected"
+        );
+
+        // Relative paths must be rejected even when CWD is inside a known session root.
+        assert!(
+            !is_safe_session_path("session.jsonl"),
+            "relative path inside session root CWD must be rejected"
+        );
+        assert!(
+            !is_safe_session_path("./session.jsonl"),
+            "dot-relative path inside session root CWD must be rejected"
+        );
+
+        let app =
+            actix_web::test::init_service(actix_web::App::new().service(read_local_session_file))
+                .await;
+        for rejected in [
+            spoof_link.to_str().unwrap(),
+            dir_json.to_str().unwrap(),
+            "session.jsonl",
+        ] {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("path", rejected)
+                .finish();
+            let req = actix_web::test::TestRequest::get()
+                .uri(&format!("/api/local-session/file?{query}"))
+                .to_request();
+            let resp = actix_web::test::call_service(&app, req).await;
+            assert_eq!(
+                resp.status(),
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "expected 400 for {rejected}"
+            );
+        }
     }
 }
