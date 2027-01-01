@@ -416,18 +416,28 @@ fn redact_details(value: serde_json::Value) -> Option<serde_json::Value> {
     let kept: serde_json::Map<String, serde_json::Value> = fields
         .into_iter()
         .filter(|(key, _)| EXPORTABLE_DETAIL_KEYS.contains(&key.as_str()))
-        .map(|(key, value)| match value {
-            serde_json::Value::String(text) => {
-                (key, serde_json::Value::String(redact_sensitive(&text)))
-            }
-            other => (key, other),
-        })
+        .map(|(key, value)| (key, redact_json_value(value)))
         .collect();
 
     if kept.is_empty() {
         return None;
     }
     Some(serde_json::Value::Object(kept))
+}
+
+fn redact_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => serde_json::Value::String(redact_sensitive(&text)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(redact_json_value).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_json_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 fn render_markdown(
@@ -618,13 +628,64 @@ fn redact_sensitive(input: &str) -> String {
         "api_key",
         "access_key",
         "private_key",
+        "authorization",
     ];
 
-    let mut out = input.to_string();
+    let mut out = redact_url_credentials(input);
     for key in KEYS {
         out = redact_key_values(&out, key);
     }
     out
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+
+    while let Some(rel) = input[pos..].find("://") {
+        let sep = pos + rel;
+        let authority_start = sep + 3;
+        if !has_valid_url_scheme(&input[..sep]) {
+            out.push_str(&input[pos..authority_start]);
+            pos = authority_start;
+            continue;
+        }
+        let authority_end = input[authority_start..]
+            .find(is_url_authority_boundary)
+            .map(|idx| authority_start + idx)
+            .unwrap_or(input.len());
+        let authority = &input[authority_start..authority_end];
+        if let Some(at_rel) = authority.rfind('@') {
+            out.push_str(&input[pos..authority_start]);
+            out.push_str("<redacted>@");
+            pos = authority_start + at_rel + 1;
+        } else {
+            out.push_str(&input[pos..authority_end]);
+            pos = authority_end;
+        }
+    }
+
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn has_valid_url_scheme(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut start = bytes.len();
+    while start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b'+' | b'-' | b'.'))
+    {
+        start -= 1;
+    }
+    start < bytes.len() && bytes[start].is_ascii_alphabetic()
+}
+
+fn is_url_authority_boundary(ch: char) -> bool {
+    matches!(
+        ch,
+        '/' | '?' | '#' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | '<' | '>' | ')' | ',' | ';' | '}'
+    )
 }
 
 fn redact_key_values(input: &str, key: &str) -> String {
@@ -646,22 +707,70 @@ fn redact_key_values(input: &str, key: &str) -> String {
         }
 
         cursor += 1;
-        while cursor < input.len() && is_space_or_quote(input.as_bytes()[cursor]) {
+        while cursor < input.len() && matches!(input.as_bytes()[cursor], b' ' | b'\t') {
             cursor += 1;
+        }
+
+        if let Some(&quote @ (b'"' | b'\'')) = input.as_bytes().get(cursor) {
+            cursor += 1;
+            out.push_str(&input[pos..cursor]);
+            out.push_str("<redacted>");
+            pos = scan_quoted_value_end(input, cursor, quote);
+            continue;
         }
 
         out.push_str(&input[pos..cursor]);
         out.push_str("<redacted>");
 
-        let value_end = input[cursor..]
+        let mut value_end = input[cursor..]
             .find(is_value_boundary)
             .map(|idx| cursor + idx)
             .unwrap_or(input.len());
+        if is_auth_scheme(&input[cursor..value_end]) {
+            let mut next = value_end;
+            while next < input.len() && matches!(input.as_bytes()[next], b' ' | b'\t') {
+                next += 1;
+            }
+            if next > value_end && next < input.len() {
+                value_end = input[next..]
+                    .find(is_value_boundary)
+                    .map(|idx| next + idx)
+                    .unwrap_or(input.len());
+            }
+        }
         pos = value_end;
     }
 
     out.push_str(&input[pos..]);
     out
+}
+
+fn scan_quoted_value_end(input: &str, start: usize, quote: u8) -> usize {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' && b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                let ch_len = input[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if b == quote || matches!(b, b'\n' | b'\r') {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn is_auth_scheme(token: &str) -> bool {
+    token.eq_ignore_ascii_case("bearer")
+        || token.eq_ignore_ascii_case("basic")
+        || token.eq_ignore_ascii_case("token")
+        || token.eq_ignore_ascii_case("digest")
 }
 
 fn is_space_or_quote(byte: u8) -> bool {
@@ -848,6 +957,65 @@ mod tests {
         let redacted = redact_sensitive(input);
 
         assert_eq!(redacted, r#"{"token":"<redacted>","ok":true}"#);
+    }
+
+    #[test]
+    fn redacts_quoted_values_with_whitespace_and_escaped_quotes() {
+        let json_bearer = r#"{"token": "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", "ok": true}"#;
+        assert_eq!(
+            redact_sensitive(json_bearer),
+            r#"{"token": "<redacted>", "ok": true}"#
+        );
+
+        let spaced_password = r#"password="hunter2 extra phrase" next=visible"#;
+        assert_eq!(
+            redact_sensitive(spaced_password),
+            r#"password="<redacted>" next=visible"#
+        );
+
+        let escaped_quote = r#"{"secret": "head \"inner\" tail", "ok": true}"#;
+        assert_eq!(
+            redact_sensitive(escaped_quote),
+            r#"{"secret": "<redacted>", "ok": true}"#
+        );
+
+        let single_quoted = "passwd='part one, part two' status=ok";
+        assert_eq!(
+            redact_sensitive(single_quoted),
+            "passwd='<redacted>' status=ok"
+        );
+    }
+
+    #[test]
+    fn redacts_authorization_headers_and_url_credentials() {
+        let auth_header = "Authorization: Bearer sk-live-secret-999 status=401";
+        let redacted_auth = redact_sensitive(auth_header);
+        assert!(!redacted_auth.contains("sk-live-secret-999"));
+        assert_eq!(redacted_auth, "Authorization: <redacted> status=401");
+
+        let url_msg = "failed fetching https://alice@corp.example:p@ss-secret@repo.example.com/v1/index.toml?access_key=ak123";
+        let redacted_url = redact_sensitive(url_msg);
+        assert!(!redacted_url.contains("alice@corp.example"));
+        assert!(!redacted_url.contains("p@ss-secret"));
+        assert!(!redacted_url.contains("ak123"));
+        assert_eq!(
+            redacted_url,
+            "failed fetching https://<redacted>@repo.example.com/v1/index.toml?access_key=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redact_details_scrubs_endpoint_url_credentials() {
+        let details = serde_json::json!({
+            "endpoint": "https://deploy:top-secret@mirror.example.com/v1/meta.toml",
+            "current_version": "0.2.17"
+        });
+        let redacted = redact_details(details).expect("exportable details");
+        assert_eq!(
+            redacted["endpoint"],
+            "https://<redacted>@mirror.example.com/v1/meta.toml"
+        );
+        assert_eq!(redacted["current_version"], "0.2.17");
     }
 
     #[test]
